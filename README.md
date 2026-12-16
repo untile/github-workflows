@@ -15,7 +15,7 @@ Centralizes CI/CD pipelines, composite actions, and shared automation logic to k
 
 ## 🚀 Available Workflows
 
-This repository contains 4 reusable workflows:
+This repository contains 5 reusable workflows:
 
 ### 1. [Audit Dependencies](documentation/audit-dependencies.md)
 
@@ -129,6 +129,29 @@ jobs:
       create-pr-comment: true
       create-issues: true
       fail-on-blocking-issues: true
+```
+
+---
+
+### 5. [Jira Key Check](documentation/jira-key-check.md)
+
+Reusable workflow that **warns when a PR has no Jira key** in its title, description or branch name:
+
+- Turns the check red without blocking the merge
+- Skips PRs opened by bots
+
+Usage example:
+
+```yaml
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+    branches: [development] # the branch feature PRs target; leaves release PRs out
+jobs:
+  jira-key:
+    uses: untile/github-workflows/.github/workflows/jira-key-check.yml@v1
+    with:
+      project_keys: "ABC"
 ```
 
 ---
