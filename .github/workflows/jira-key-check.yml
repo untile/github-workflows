@@ -1,0 +1,40 @@
+name: Jira Key Check (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      project_keys:
+        description: "Jira project key. Separate several with | (e.g. 'ABC' or 'ABC|XYZ')"
+        required: true
+        type: string
+      runs_on:
+        description: "Runner label for the job. Empty uses the RUNNER variable (org or repo), falling back to ubuntu-latest"
+        required: false
+        default: ""
+        type: string
+
+permissions: {}
+
+jobs:
+  jira-key:
+    name: Jira key in PR
+    runs-on: ${{ inputs.runs_on || vars.RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.type != 'Bot' }}
+
+    steps:
+      - name: Check title, description and branch
+        # PR text is untrusted: pass it through env, never inline it in the script
+        env:
+          PROJECT_KEYS: ${{ inputs.project_keys }}
+          TITLE: ${{ github.event.pull_request.title }}
+          BODY: ${{ github.event.pull_request.body }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          PROJECT_KEYS="${PROJECT_KEYS// /}"
+          if printf '%s\n%s\n%s\n' "$TITLE" "$BODY" "$HEAD_REF" | grep -qwE "($PROJECT_KEYS)-[1-9][0-9]*"; then
+            echo "✅ Jira key found"
+            exit 0
+          fi
+          echo "::error title=No Jira key::Add the ticket under Related Issues in the PR description. Without it, the ticket does not move in Jira."
+          exit 1
