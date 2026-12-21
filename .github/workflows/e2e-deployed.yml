@@ -31,6 +31,18 @@ on:
         default: "."
         type: string
 
+      install_directory:
+        description: "Directory with the lockfile, where npm ci runs. The repo root suits a monorepo whose suite is in a package"
+        required: false
+        default: "."
+        type: string
+
+      npm_scope:
+        description: "Scope of the private packages on GitHub Packages (e.g. '@untile'), for a .npmrc that does not set its registry. Empty leaves it to the project's .npmrc"
+        required: false
+        default: ""
+        type: string
+
       node_version:
         description: "Node.js version"
         required: false
@@ -142,6 +154,9 @@ jobs:
       E2E_ENVIRONMENT: ${{ inputs.environment }}
       # secrets cannot be read in a step's if
       HAS_REGISTRY_TOKEN: ${{ secrets.registry_token != '' }}
+      # One Compose project per run, also for setup_command's own compose files: runs that share a Docker daemon
+      # never share containers, volumes or ports, and never tear down each other's stack
+      COMPOSE_PROJECT_NAME: e2e-${{ inputs.project }}-${{ github.run_id }}-${{ github.run_attempt }}
 
     defaults:
       run:
@@ -159,16 +174,23 @@ jobs:
         with:
           node-version: ${{ inputs.node_version }}
 
-      # Only the token: the project's .npmrc keeps its scoped registry, and public packages stay on npmjs.
+      # Only the token, and the scope's registry when npm_scope is set: public packages stay on npmjs.
       # The file holds a reference to NODE_AUTH_TOKEN, never the token, and lives in RUNNER_TEMP, cleared per job.
       - name: Configure npm authentication
         if: env.HAS_REGISTRY_TOKEN == 'true'
+        env:
+          NPM_SCOPE: ${{ inputs.npm_scope }}
         run: |
           # shellcheck disable=SC2016 # literal on purpose: npm expands it at install time
           echo '//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}' > "$RUNNER_TEMP/.npmrc"
+          if [ -n "$NPM_SCOPE" ]; then
+            [[ $NPM_SCOPE =~ ^@[a-z0-9][a-z0-9._-]*$ ]] || { echo "::error::npm_scope '${NPM_SCOPE}' is not a valid scope, e.g. @untile"; exit 1; }
+            echo "${NPM_SCOPE}:registry=https://npm.pkg.github.com" >> "$RUNNER_TEMP/.npmrc"
+          fi
           echo "NPM_CONFIG_USERCONFIG=$RUNNER_TEMP/.npmrc" >> "$GITHUB_ENV"
 
       - name: Install dependencies
+        working-directory: ${{ inputs.install_directory }}
         run: npm ci
         env:
           NODE_AUTH_TOKEN: ${{ secrets.registry_token }}
@@ -213,15 +235,7 @@ jobs:
           distribution: temurin
           java-version: ${{ inputs.java_version }}
 
-      # A persistent self-hosted runner can keep the last run's volumes (e.g. a stale, root-owned file the
-      # service cannot read): start from clean ones. On runners with a Docker daemon per job, this does nothing.
-      - name: Reset the Docker stack
-        if: inputs.compose_file != ''
-        working-directory: ${{ github.workspace }}
-        env:
-          COMPOSE_FILE: ${{ inputs.compose_file }}
-        run: docker compose down -v || true
-
+      # Its own project name (COMPOSE_PROJECT_NAME): never reuses a volume an earlier run left on a persistent runner
       - name: Start the Docker stack
         if: inputs.compose_file != ''
         working-directory: ${{ github.workspace }}
@@ -229,9 +243,12 @@ jobs:
           COMPOSE_FILE: ${{ inputs.compose_file }}
         run: docker compose up -d --wait
 
+      # A command by design, inlined like test_command: callers must never build it from github.event text
       - name: Set up the test data
         if: inputs.setup_command != ''
         working-directory: ${{ github.workspace }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.registry_token }}
         run: ${{ inputs.setup_command }}
 
       - name: Resolve Playwright version
@@ -326,11 +343,12 @@ jobs:
 
   # A job of its own, so a run killed by timeout-minutes or a hung suite still posts: a green run posts too,
   # so a missing message flags a run that never got to this job. Posting never fails the run.
+  # A PR run cancelled by a newer push is replaced, not lost: it posts nothing
   notify:
     name: Post the result to #e2e-alerts
     needs: e2e
     # Always posts, cancelled runs included: a job past timeout-minutes ends as cancelled, not failure
-    if: always()
+    if: always() && !(github.event_name == 'pull_request' && needs.e2e.result == 'cancelled')
     # GitHub-hosted: still posts when the self-hosted pool is down or saturated
     runs-on: ubuntu-latest
     timeout-minutes: 5

@@ -5,7 +5,7 @@ Runs a project's Playwright BDD suite against a deployed environment (dev, stagi
 - **Deployed mode** (default) tests a deploy: the built image and the environment's own configuration (auth, secrets, URLs).
 - **Docker mode** (`compose_file` set) tests the code on a stack the job starts, e.g. on every PR and nightly. Use the environment name `docker`: `e2e-genip-docker`.
 
-The workflow keeps the name `e2e-deployed.yml` in both modes, so that existing `@v1` callers keep working.
+The workflow keeps the name `e2e-deployed.yml` in both modes, so a caller's `uses:` line never changes.
 
 ---
 
@@ -34,12 +34,14 @@ The job reads its vars and secrets from the GitHub environment `e2e-<project>-<e
 - **project** (string, required): project name, lowercase, e.g. `kiverify`.
 - **environment** (string, required): e.g. `dev`, `staging`.
 - **ref** (string, default `""`): ref to check out the suite from, e.g. `development`. Empty uses the triggering ref.
-- **working_directory** (string, default `.`): directory with the Playwright project.
+- **working_directory** (string, default `.`): directory with the Playwright project. The suite, the report and the Playwright install run here.
+- **install_directory** (string, default `.`): directory with the lockfile, where `npm ci` runs. The repo root suits a monorepo whose suite lives in a package (KiVerify, GenIP). Set it to the suite's directory when that directory has its own lockfile.
+- **npm_scope** (string, default `""`): scope of the private packages on GitHub Packages, e.g. `@untile`. Only needed when the project's `.npmrc` does not set that scope's registry.
 - **node_version** (string, default `24`)
-- **test_command** (string, default `npm run test:e2e`)
+- **test_command** (string, default `npm run test:e2e`). Like `setup_command` and `report_command`, it runs as written: **never build it from `github.event.*` text** (PR title, branch name), which a PR author controls.
 - **report_command** (string, default `""`): runs after the suite even when it fails, e.g. `npm run test:e2e:report` for Allure.
 - **compose_file** (string, default `""`): Docker mode. The compose file of the stack, from the repo root, e.g. `docker-compose.e2e.yml`.
-- **setup_command** (string, default `""`): runs **from the repo root** after the stack is up and before the suite: env files, migrations, seed data, OTP codes, a browser container. Several lines are fine.
+- **setup_command** (string, default `""`): runs **from the repo root** after the stack is up and before the suite: env files, migrations, seed data, OTP codes, a browser container. Several lines are fine. Dependencies are already installed in `install_directory`, and `NODE_AUTH_TOKEN` is set, so the command can install more if it needs to.
 - **install_browsers** (boolean, default `true`): set `false` when the suite connects to a browser in Docker (e.g. `E2E_BROWSER_WS`).
 - **java_version** (string, default `""`): sets up Java, e.g. `21`, when `allure generate` needs it.
 - **bdd_tags** (string, default `not @flaky and not @visual`): exported as `BDD_TAGS`.
@@ -54,7 +56,7 @@ The job reads its vars and secrets from the GitHub environment `e2e-<project>-<e
 ## 🔑 Secrets
 
 - **slack_webhook_url** (optional): the incoming webhook of **#e2e-alerts**. Without it, the run logs a warning and posts nothing.
-- **registry_token** (optional): token for private GitHub packages. Only the auth token is configured: the project's `.npmrc` must set its scope's registry (e.g. `@untile:registry=https://npm.pkg.github.com`), and every other package still comes from npmjs.
+- **registry_token** (optional): token for private GitHub packages. Only the auth token is configured, so every public package still comes from npmjs. The scope's registry must come from the project's `.npmrc` (e.g. `@untile:registry=https://npm.pkg.github.com`) or from `npm_scope`. Without either, `npm ci` fails with a 404 on the private package.
 
 Project secrets (test users, client IDs, etc.) go in the `e2e-<project>-<env>` environment, not here.
 
@@ -64,13 +66,13 @@ Project secrets (test users, client IDs, etc.) go in the `e2e-<project>-<env>` e
 
 With `compose_file` set, the job:
 
-1. Runs `docker compose down -v`, so a persistent self-hosted runner starts from clean volumes.
+1. Names its Compose project `e2e-<project>-<run_id>-<attempt>` (`COMPOSE_PROJECT_NAME`, set for the whole job, so `setup_command`'s own compose files use it too). Runs that share a Docker daemon (two runners on one host, a PR run and the nightly) never share containers or volumes, and never tear down each other's stack. A run never reuses a volume an earlier run left behind. **Host ports are still shared:** if the compose file publishes fixed ports (e.g. `5432:5432`), two stacks on one daemon clash and the second `up` fails. Give each runner its own Docker daemon, or one Docker run per host at a time.
 2. Runs `docker compose up -d --wait`: give every service a `healthcheck`, or `--wait` cannot tell when it is ready.
 3. Runs `setup_command`, then the suite.
 4. On failure, uploads `docker compose logs` as `e2e-docker-logs-<project>-<env>-<run_id>-<attempt>`.
 5. Always runs `docker compose down -v` at the end.
 
-The runner needs Docker with Compose v2. The services' logs are **not masked** like the job log: keep secrets out of what they print.
+The runner needs Docker with Compose v2. A run killed before its teardown (runner lost, job timeout) leaves its volumes behind: on a persistent self-hosted runner, prune them on a schedule (`docker volume prune`). The services' logs are **not masked** like the job log: keep secrets out of what they print.
 
 ---
 
@@ -190,6 +192,6 @@ Add `E2E_BROWSER_WS` (e.g. `ws://127.0.0.1:3333/`) as a var of the `e2e-genip-do
 
 A failed scenario, report command, stack start or `setup_command` fails the run. Uploading the reports, saving the browser cache and posting to Slack never fail it.
 
-**Docker mode:** each ref has its own concurrency group, so PRs never wait on each other. A new push to a PR cancels that PR's older run.
+**Docker mode:** each ref has its own concurrency group, so PRs never wait on each other. A new push to a PR cancels that PR's older run, and that cancelled run posts nothing to Slack. Other runs on the same ref (`workflow_dispatch`, the nightly) queue instead, and GitHub keeps only one pending run per group: a third run replaces the pending one.
 
 **Deployed mode:** runs on the same environment never overlap, and a running suite is never cancelled. GitHub keeps **only one pending run** per environment: a third run replaces the pending one, which is cancelled. If a production deploy `needs` an E2E job, a replaced run cancels that deploy too, so re-run it.
