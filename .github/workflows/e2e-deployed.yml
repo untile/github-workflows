@@ -1,0 +1,228 @@
+name: E2E Deployed (Reusable)
+
+# Runs a project's Playwright BDD suite against a deployed environment and posts the result to #e2e-alerts.
+# Naming, per project and environment: the caller file is `e2e-<project>-<env>.yml` (e.g. `e2e-kiverify-dev.yml`),
+# and its URLs, test users and secrets live in the caller repo's GitHub environment `e2e-<project>-<env>`.
+# Every var and secret of that environment is exported to the suite under its own name.
+
+on:
+  workflow_call:
+    inputs:
+      project:
+        description: "Project name, lowercase (e.g. 'kiverify')"
+        required: true
+        type: string
+
+      environment:
+        description: "Environment to test (e.g. 'dev', 'staging'). The job uses the GitHub environment e2e-<project>-<environment>"
+        required: true
+        type: string
+
+      ref:
+        description: "Git ref to check out the suite from. Empty uses the triggering ref"
+        required: false
+        default: ""
+        type: string
+
+      working_directory:
+        description: "Directory with the Playwright project (e.g. 'packages/webapp')"
+        required: false
+        default: "."
+        type: string
+
+      node_version:
+        description: "Node.js version"
+        required: false
+        default: "24"
+        type: string
+
+      test_command:
+        description: "Command that runs the suite"
+        required: false
+        default: "npm run test:e2e"
+        type: string
+
+      report_command:
+        description: "Command that generates the report after the suite (e.g. 'npm run test:e2e:report'). Empty skips it"
+        required: false
+        default: ""
+        type: string
+
+      bdd_tags:
+        description: "Tag expression exported as BDD_TAGS"
+        required: false
+        default: "not @flaky and not @visual"
+        type: string
+
+      browsers:
+        description: "Playwright browsers to install, space-separated"
+        required: false
+        default: "chromium"
+        type: string
+
+      required_env:
+        description: "Comma-separated vars/secrets of the environment that must be set (e.g. 'E2E_WEBAPP_URL,E2E_TEST_USERS_JSON')"
+        required: false
+        default: ""
+        type: string
+
+      timeout_minutes:
+        description: "Job timeout in minutes. Keep Playwright's globalTimeout under it"
+        required: false
+        default: 20
+        type: number
+
+      report_retention_days:
+        description: "Days to keep the reports artifact"
+        required: false
+        default: 7
+        type: number
+
+      runs_on:
+        description: "Runner label for the job. Empty uses the RUNNER variable (org or repo), falling back to ubuntu-latest"
+        required: false
+        default: ""
+        type: string
+
+    secrets:
+      registry_token:
+        description: "GitHub token for private package registry access (optional)"
+        required: false
+      slack_webhook_url:
+        description: "Incoming webhook of the #e2e-alerts Slack channel (optional; without it nothing is posted)"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    name: E2E ${{ inputs.project }} (${{ inputs.environment }})
+    runs-on: ${{ inputs.runs_on || vars.RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    environment: e2e-${{ inputs.project }}-${{ inputs.environment }}
+
+    # One run per environment at a time; a newer one waits instead of cancelling a running suite
+    concurrency:
+      group: e2e-${{ inputs.project }}-${{ inputs.environment }}
+      cancel-in-progress: false
+
+    env:
+      BDD_TAGS: ${{ inputs.bdd_tags }}
+      E2E_PROJECT: ${{ inputs.project }}
+      E2E_ENVIRONMENT: ${{ inputs.environment }}
+
+    defaults:
+      run:
+        working-directory: ${{ inputs.working_directory }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.ref }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+          registry-url: ${{ secrets.registry_token && 'https://npm.pkg.github.com' || '' }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.registry_token }}
+
+      - name: Install dependencies
+        run: npm ci
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.registry_token }}
+
+      # Through env and jq, never inlined: values stay masked and cannot inject shell
+      - name: Load the environment's vars and secrets
+        env:
+          VARS_JSON: ${{ toJSON(vars) }}
+          SECRETS_JSON: ${{ toJSON(secrets) }}
+        run: |
+          delimiter="EOF_$(openssl rand -hex 16)"
+          for json in "$VARS_JSON" "$SECRETS_JSON"; do
+            jq -r --arg d "$delimiter" \
+              'del(.github_token, .registry_token, .slack_webhook_url) | to_entries[] | "\(.key)<<\($d)\n\(.value)\n\($d)"' \
+              <<< "$json" >> "$GITHUB_ENV"
+          done
+
+      - name: Check the environment's configuration
+        if: inputs.required_env != ''
+        env:
+          REQUIRED_ENV: ${{ inputs.required_env }}
+        run: |
+          status=0
+          IFS=',' read -ra names <<< "${REQUIRED_ENV// /}"
+          for name in "${names[@]}"; do
+            [ -n "${!name}" ] || { echo "::error::${name} is missing in the e2e-${E2E_PROJECT}-${E2E_ENVIRONMENT} environment"; status=1; }
+          done
+          exit $status
+
+      - name: Resolve Playwright version
+        id: playwright-version
+        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          # runner.arch: runner.os is "Linux" on both arm64 and x64 runners
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright-version.outputs.version }}-${{ inputs.browsers }}
+
+      - name: Install Playwright browsers
+        env:
+          BROWSERS: ${{ inputs.browsers }}
+          CACHE_HIT: ${{ steps.playwright-cache.outputs.cache-hit }}
+        # BROWSERS is unquoted on purpose: it splits into one argument per browser
+        run: |
+          # shellcheck disable=SC2086
+          if [ "$CACHE_HIT" = "true" ]; then
+            npx playwright install-deps $BROWSERS
+          else
+            npx playwright install --with-deps $BROWSERS
+          fi
+
+      - name: Run BDD suite
+        run: ${{ inputs.test_command }}
+
+      # Always, green runs included: the screenshots show a scenario passed for the right reason
+      - name: Generate report
+        if: always() && inputs.report_command != ''
+        run: ${{ inputs.report_command }}
+
+      # A failed upload never fails the run
+      - name: Upload reports
+        id: upload-reports
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-reports-${{ inputs.project }}-${{ inputs.environment }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ inputs.working_directory }}/allure-report/
+            ${{ inputs.working_directory }}/playwright-report/
+            ${{ inputs.working_directory }}/test-results/
+          if-no-files-found: ignore
+          retention-days: ${{ inputs.report_retention_days }}
+          overwrite: true
+
+      # Green runs too, so a missing message flags a run that never got here. Posting never fails the run
+      - name: Post the result to #e2e-alerts
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        env:
+          WEBHOOK: ${{ secrets.slack_webhook_url }}
+          STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPORT_URL: ${{ steps.upload-reports.outputs.artifact-url }}
+        run: |
+          [ -n "$WEBHOOK" ] || { echo "::warning::No slack_webhook_url: result not posted to #e2e-alerts"; exit 0; }
+          [ "$STATUS" = "success" ] && icon="✅" || icon="❌"
+          text="${icon} *e2e-${E2E_PROJECT}-${E2E_ENVIRONMENT}*: ${STATUS}"$'\n'"<${RUN_URL}|Run>"
+          [ -n "$REPORT_URL" ] && text="${text} · <${REPORT_URL}|Reports>"
+          jq -n --arg text "$text" '{text: $text}' \
+            | curl -fsS -X POST -H 'Content-Type: application/json' --data @- "$WEBHOOK"
