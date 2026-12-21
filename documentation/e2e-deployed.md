@@ -1,8 +1,11 @@
 # E2E Deployed Workflow
 
-Runs a project's Playwright BDD suite against a deployed environment (dev, staging) and posts the result to the **#e2e-alerts** Slack channel, green runs included, so a missing message flags a run that never finished. The message comes from a separate job, so a run that times out or is cancelled still posts.
+Runs a project's Playwright BDD suite against a deployed environment (dev, staging) or against a Docker stack the job starts (**Docker mode**), and posts the result to the **#e2e-alerts** Slack channel, green runs included, so a missing message flags a run that never finished. The message comes from a separate job, so a run that times out or is cancelled still posts.
 
-It tests a deploy, not the code: the built image and the environment's own configuration (auth, secrets, URLs).
+- **Deployed mode** (default) tests a deploy: the built image and the environment's own configuration (auth, secrets, URLs).
+- **Docker mode** (`compose_file` set) tests the code on a stack the job starts, e.g. on every PR and nightly. Use the environment name `docker`: `e2e-genip-docker`.
+
+The workflow keeps the name `e2e-deployed.yml` in both modes, so that existing `@v1` callers keep working.
 
 ---
 
@@ -35,6 +38,10 @@ The job reads its vars and secrets from the GitHub environment `e2e-<project>-<e
 - **node_version** (string, default `24`)
 - **test_command** (string, default `npm run test:e2e`)
 - **report_command** (string, default `""`): runs after the suite even when it fails, e.g. `npm run test:e2e:report` for Allure.
+- **compose_file** (string, default `""`): Docker mode. The compose file of the stack, from the repo root, e.g. `docker-compose.e2e.yml`.
+- **setup_command** (string, default `""`): runs **from the repo root** after the stack is up and before the suite: env files, migrations, seed data, OTP codes, a browser container. Several lines are fine.
+- **install_browsers** (boolean, default `true`): set `false` when the suite connects to a browser in Docker (e.g. `E2E_BROWSER_WS`).
+- **java_version** (string, default `""`): sets up Java, e.g. `21`, when `allure generate` needs it.
 - **bdd_tags** (string, default `not @flaky and not @visual`): exported as `BDD_TAGS`.
 - **browsers** (string, default `chromium`): space-separated.
 - **required_env** (string, default `""`): comma-separated `E2E_*` names that must be set in the environment. The run fails early with a clear error when one is missing, does not start with `E2E_` (only those are exported) or is not a valid variable name. Empty entries are ignored.
@@ -47,15 +54,47 @@ The job reads its vars and secrets from the GitHub environment `e2e-<project>-<e
 ## 🔑 Secrets
 
 - **slack_webhook_url** (optional): the incoming webhook of **#e2e-alerts**. Without it, the run logs a warning and posts nothing.
-- **registry_token** (optional): token for private GitHub packages.
+- **registry_token** (optional): token for private GitHub packages. Only the auth token is configured: the project's `.npmrc` must set its scope's registry (e.g. `@untile:registry=https://npm.pkg.github.com`), and every other package still comes from npmjs.
 
 Project secrets (test users, client IDs, etc.) go in the `e2e-<project>-<env>` environment, not here.
 
 ---
 
+## 🐳 Docker mode
+
+With `compose_file` set, the job:
+
+1. Runs `docker compose down -v`, so a persistent self-hosted runner starts from clean volumes.
+2. Runs `docker compose up -d --wait`: give every service a `healthcheck`, or `--wait` cannot tell when it is ready.
+3. Runs `setup_command`, then the suite.
+4. On failure, uploads `docker compose logs` as `e2e-docker-logs-<project>-<env>-<run_id>-<attempt>`.
+5. Always runs `docker compose down -v` at the end.
+
+The runner needs Docker with Compose v2. The services' logs are **not masked** like the job log: keep secrets out of what they print.
+
+---
+
+## 🔐 One Time Password (OTP)
+
+How the suite gets the code depends on where it runs:
+
+| Where | How the suite gets the code | Set up |
+|---|---|---|
+| Docker | Planted in the stack's database, or read from a mail catcher (e.g. Mailpit) in the compose file | In `setup_command` or the suite. The stack is the suite's own, so this is safe |
+| Deployed, authenticator app (TOTP) | The suite generates the code from the test account's TOTP seed | Store the seed as the secret `E2E_TOTP_SECRET` (one per account, e.g. inside `E2E_TEST_USERS_JSON`) |
+| Deployed, email or SMS | A test inbox API, or a bypass that exists only in that environment | A design decision per project: agree it with the team before automating |
+
+Rules:
+
+- OTP seeds and bypasses belong only to **test accounts**, never to real users, and never reach production.
+- Keep them in the `e2e-<project>-<env>` environment as secrets, never in the repo or in fixtures.
+- A scenario that cannot get a code on a deployed environment stays on the Docker stack: tag it so the deployed runs leave it out (e.g. `not @otp` in `bdd_tags`).
+
+---
+
 ## 📦 Artifacts
 
-One artifact, `e2e-reports-<project>-<env>-<run_id>-<attempt>`, with `allure-report/`, `playwright-report/` and `test-results/` (whichever exist). The Slack message links to it.
+One artifact, `e2e-reports-<project>-<env>-<run_id>-<attempt>`, with `allure-report/`, `playwright-report/` and `test-results/` (whichever exist). The Slack message links to it. Docker mode adds the stack's logs on failure (see above).
 
 ---
 
@@ -105,10 +144,52 @@ Staging, called between the staging and production deploys so production waits o
   #   ...
 ```
 
+Docker mode, `.github/workflows/e2e-genip-docker.yml`: the OTP code is planted in the stack's database and the browser runs in Docker. It runs on every PR, and posts to Slack only on the nightly.
+
+```yaml
+name: e2e-genip-docker
+
+on:
+  pull_request:
+    branches: [development, master]
+  schedule:
+    - cron: '0 3 * * 1-5'
+  workflow_dispatch:
+
+jobs:
+  e2e:
+    uses: untile/github-workflows/.github/workflows/e2e-deployed.yml@v1
+    with:
+      project: genip
+      environment: docker
+      ref: ${{ github.event_name == 'schedule' && 'development' || '' }}
+      compose_file: docker-compose.e2e.yml
+      setup_command: |
+        cp apps/api/.env.e2e.example apps/api/.env.e2e
+        cp apps/web/.env.e2e.example apps/web/.env.e2e
+        npm run test:e2e:setup
+        npm --prefix packages/e2e run e2e:browser:up
+      install_browsers: false
+      working_directory: packages/e2e
+      test_command: npm run e2e
+      report_command: npm run e2e:report
+      java_version: '21'
+      bdd_tags: ${{ github.event_name == 'pull_request' && '@smoke' || 'not @manual and not @flaky' }}
+      timeout_minutes: 30
+    secrets:
+      registry_token: ${{ secrets.WORKFLOW_TOKEN }}
+      # PR runs would flood #e2e-alerts: post the nightly only
+      slack_webhook_url: ${{ github.event_name == 'schedule' && secrets.E2E_SLACK_WEBHOOK_URL || '' }}
+```
+
+Add `E2E_BROWSER_WS` (e.g. `ws://127.0.0.1:3333/`) as a var of the `e2e-genip-docker` environment.
+
 ---
 
 ## 🚨 Blocking Behavior
 
-A failed scenario or a failed report command fails the run. Uploading the reports, saving the browser cache and posting to Slack never fail it.
+A failed scenario, report command, stack start or `setup_command` fails the run. Uploading the reports, saving the browser cache and posting to Slack never fail it.
 
-Runs on the same environment never overlap, and a running suite is never cancelled. GitHub keeps **only one pending run** per environment: a third run replaces the pending one, which is cancelled. If a production deploy `needs` an E2E job, a replaced run cancels that deploy too, so re-run it.
+**Docker mode:** each ref has its own concurrency group, so PRs never wait on each other. A new push to a PR cancels that PR's older run.
+
+**Deployed mode:** runs on the same environment never overlap, and a running suite is never cancelled. GitHub keeps **only one pending run** per environment: a third run replaces the pending one, which is cancelled. If a production deploy `needs` an E2E job, a replaced run cancels that deploy too, so re-run it.
