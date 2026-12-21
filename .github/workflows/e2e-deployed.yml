@@ -3,7 +3,7 @@ name: E2E Deployed (Reusable)
 # Runs a project's Playwright BDD suite against a deployed environment and posts the result to #e2e-alerts.
 # Naming, per project and environment: the caller file is `e2e-<project>-<env>.yml` (e.g. `e2e-kiverify-dev.yml`),
 # and its URLs, test users and secrets live in the caller repo's GitHub environment `e2e-<project>-<env>`.
-# Every var and secret of that environment is exported to the suite under its own name.
+# Only vars and secrets named E2E_* are exported to the suite, under their own names.
 
 on:
   workflow_call:
@@ -102,6 +102,9 @@ jobs:
     timeout-minutes: ${{ inputs.timeout_minutes }}
     environment: e2e-${{ inputs.project }}-${{ inputs.environment }}
 
+    outputs:
+      report_url: ${{ steps.upload-reports.outputs.artifact-url }}
+
     # One run per environment at a time; a newer one waits instead of cancelling a running suite
     concurrency:
       group: e2e-${{ inputs.project }}-${{ inputs.environment }}
@@ -137,16 +140,20 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.registry_token }}
 
       # Through env and jq, never inlined: values stay masked and cannot inject shell
-      - name: Load the environment's vars and secrets
+      # Only E2E_* names: keeps PATH, BASH_ENV, NODE_OPTIONS and unrelated repo/org secrets away from the suite.
+      # E2E_PROJECT, E2E_ENVIRONMENT and the Slack webhook are set by this workflow and never overridden.
+      - name: Load the environment's E2E_ vars and secrets
         env:
           VARS_JSON: ${{ toJSON(vars) }}
           SECRETS_JSON: ${{ toJSON(secrets) }}
         run: |
           delimiter="EOF_$(openssl rand -hex 16)"
           for json in "$VARS_JSON" "$SECRETS_JSON"; do
-            jq -r --arg d "$delimiter" \
-              'del(.github_token, .registry_token, .slack_webhook_url) | to_entries[] | "\(.key)<<\($d)\n\(.value)\n\($d)"' \
-              <<< "$json" >> "$GITHUB_ENV"
+            jq -r --arg d "$delimiter" '
+              to_entries[]
+              | select(.key | test("^E2E_[A-Za-z0-9_]+$"))
+              | select(.key | IN("E2E_PROJECT", "E2E_ENVIRONMENT", "E2E_SLACK_WEBHOOK_URL") | not)
+              | "\(.key)<<\($d)\n\(.value)\n\($d)"' <<< "$json" >> "$GITHUB_ENV"
           done
 
       - name: Check the environment's configuration
@@ -157,6 +164,9 @@ jobs:
           status=0
           IFS=',' read -ra names <<< "${REQUIRED_ENV// /}"
           for name in "${names[@]}"; do
+            [ -z "$name" ] && continue
+            # Validate before ${!name}: a non-identifier would be evaluated
+            [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "::error::'${name}' in required_env is not a valid variable name"; status=1; continue; }
             [ -n "${!name}" ] || { echo "::error::${name} is missing in the e2e-${E2E_PROJECT}-${E2E_ENVIRONMENT} environment"; status=1; }
           done
           exit $status
@@ -165,15 +175,18 @@ jobs:
         id: playwright-version
         run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
 
-      - name: Cache Playwright browsers
+      # Restore and save apart, so the browsers are cached even while the suite is red.
+      # Linux runners only: ~/.cache/ms-playwright is Linux's path, and installing the deps needs root or sudo (apt).
+      - name: Restore Playwright browsers
         id: playwright-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/ms-playwright
           # runner.arch: runner.os is "Linux" on both arm64 and x64 runners
           key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright-version.outputs.version }}-${{ inputs.browsers }}
 
       - name: Install Playwright browsers
+        id: install-browsers
         env:
           BROWSERS: ${{ inputs.browsers }}
           CACHE_HIT: ${{ steps.playwright-cache.outputs.cache-hit }}
@@ -185,6 +198,14 @@ jobs:
           else
             npx playwright install --with-deps $BROWSERS
           fi
+
+      - name: Save Playwright browsers
+        if: always() && steps.playwright-cache.outputs.cache-hit != 'true' && steps.install-browsers.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.playwright-cache.outputs.cache-primary-key }}
 
       - name: Run BDD suite
         run: ${{ inputs.test_command }}
@@ -210,19 +231,27 @@ jobs:
           retention-days: ${{ inputs.report_retention_days }}
           overwrite: true
 
-      # Green runs too, so a missing message flags a run that never got here. Posting never fails the run
+  # A job of its own, so a run killed by timeout-minutes or a hung suite still posts: a green run posts too,
+  # so a missing message flags a run that never got to this job. Posting never fails the run.
+  notify:
+    name: Post the result to #e2e-alerts
+    needs: e2e
+    if: always()
+    runs-on: ${{ inputs.runs_on || vars.RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
       - name: Post the result to #e2e-alerts
-        if: ${{ !cancelled() }}
         continue-on-error: true
         env:
           WEBHOOK: ${{ secrets.slack_webhook_url }}
-          STATUS: ${{ job.status }}
+          STATUS: ${{ needs.e2e.result }}
+          TITLE: e2e-${{ inputs.project }}-${{ inputs.environment }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          REPORT_URL: ${{ steps.upload-reports.outputs.artifact-url }}
+          REPORT_URL: ${{ needs.e2e.outputs.report_url }}
         run: |
           [ -n "$WEBHOOK" ] || { echo "::warning::No slack_webhook_url: result not posted to #e2e-alerts"; exit 0; }
           [ "$STATUS" = "success" ] && icon="✅" || icon="❌"
-          text="${icon} *e2e-${E2E_PROJECT}-${E2E_ENVIRONMENT}*: ${STATUS}"$'\n'"<${RUN_URL}|Run>"
+          text="${icon} *${TITLE}*: ${STATUS}"$'\n'"<${RUN_URL}|Run>"
           [ -n "$REPORT_URL" ] && text="${text} · <${REPORT_URL}|Reports>"
           jq -n --arg text "$text" '{text: $text}' \
             | curl -fsS -X POST -H 'Content-Type: application/json' --data @- "$WEBHOOK"
