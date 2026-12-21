@@ -158,11 +158,12 @@ jobs:
 
 ### 6. [E2E Deployed](documentation/e2e-deployed.md)
 
-Reusable workflow that **runs the Playwright BDD suite against a deployed environment**:
+Reusable workflow that **runs the Playwright BDD suite against a deployed environment or a Docker stack**:
 
 - One caller per project and environment, named `e2e-<project>-<env>` (e.g. `e2e-kiverify-dev`)
 - Reads vars and secrets from the GitHub environment `e2e-<project>-<env>`
 - Uploads the Allure and Playwright reports
+- Docker mode boots a compose stack for PR and nightly runs, e.g. for suites that plant OTP codes
 - Posts the result to the #e2e-alerts Slack channel
 
 Usage example (`.github/workflows/e2e-kiverify-dev.yml`):

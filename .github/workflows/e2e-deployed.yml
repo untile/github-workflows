@@ -1,6 +1,7 @@
 name: E2E Deployed (Reusable)
 
-# Runs a project's Playwright BDD suite against a deployed environment and posts the result to #e2e-alerts.
+# Runs a project's Playwright BDD suite against a deployed environment, or against a Docker stack the job starts
+# (Docker mode, when compose_file is set), and posts the result to #e2e-alerts.
 # Naming, per project and environment: the caller file is `e2e-<project>-<env>.yml` (e.g. `e2e-kiverify-dev.yml`),
 # and its URLs, test users and secrets live in the caller repo's GitHub environment `e2e-<project>-<env>`.
 # Only vars and secrets named E2E_* are exported to the suite, under their own names.
@@ -44,6 +45,30 @@ on:
 
       report_command:
         description: "Command that generates the report after the suite (e.g. 'npm run test:e2e:report'). Empty skips it"
+        required: false
+        default: ""
+        type: string
+
+      compose_file:
+        description: "Docker mode: compose file of the stack to test, from the repo root (e.g. 'docker-compose.e2e.yml'). Empty tests a deployed environment"
+        required: false
+        default: ""
+        type: string
+
+      setup_command:
+        description: "Runs from the repo root after the stack is up and before the suite (env files, migrations, seed, OTP, browser container). Empty skips it"
+        required: false
+        default: ""
+        type: string
+
+      install_browsers:
+        description: "Install Playwright browsers on the runner. False when the suite connects to a browser in Docker"
+        required: false
+        default: true
+        type: boolean
+
+      java_version:
+        description: "Java version to set up (e.g. '21' for 'allure generate'). Empty skips it"
         required: false
         default: ""
         type: string
@@ -105,15 +130,18 @@ jobs:
     outputs:
       report_url: ${{ steps.upload-reports.outputs.artifact-url }}
 
-    # One run per environment at a time; a newer one waits instead of cancelling a running suite
+    # Deployed: one run per environment at a time; a newer one waits instead of cancelling a running suite.
+    # Docker: each run has its own stack, so one group per ref, and a new push cancels its PR's older run.
     concurrency:
-      group: e2e-${{ inputs.project }}-${{ inputs.environment }}
-      cancel-in-progress: false
+      group: e2e-${{ inputs.project }}-${{ inputs.environment }}${{ inputs.compose_file != '' && format('-{0}', github.ref) || '' }}
+      cancel-in-progress: ${{ inputs.compose_file != '' && github.event_name == 'pull_request' }}
 
     env:
       BDD_TAGS: ${{ inputs.bdd_tags }}
       E2E_PROJECT: ${{ inputs.project }}
       E2E_ENVIRONMENT: ${{ inputs.environment }}
+      # secrets cannot be read in a step's if
+      HAS_REGISTRY_TOKEN: ${{ secrets.registry_token != '' }}
 
     defaults:
       run:
@@ -130,9 +158,15 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: ${{ inputs.node_version }}
-          registry-url: ${{ secrets.registry_token && 'https://npm.pkg.github.com' || '' }}
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.registry_token }}
+
+      # Only the token: the project's .npmrc keeps its scoped registry, and public packages stay on npmjs.
+      # The file holds a reference to NODE_AUTH_TOKEN, never the token, and lives in RUNNER_TEMP, cleared per job.
+      - name: Configure npm authentication
+        if: env.HAS_REGISTRY_TOKEN == 'true'
+        run: |
+          # shellcheck disable=SC2016 # literal on purpose: npm expands it at install time
+          echo '//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}' > "$RUNNER_TEMP/.npmrc"
+          echo "NPM_CONFIG_USERCONFIG=$RUNNER_TEMP/.npmrc" >> "$GITHUB_ENV"
 
       - name: Install dependencies
         run: npm ci
@@ -172,13 +206,43 @@ jobs:
           done
           exit $status
 
+      - name: Setup Java
+        if: inputs.java_version != ''
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java_version }}
+
+      # A persistent self-hosted runner can keep the last run's volumes (e.g. a stale, root-owned file the
+      # service cannot read): start from clean ones. On runners with a Docker daemon per job, this does nothing.
+      - name: Reset the Docker stack
+        if: inputs.compose_file != ''
+        working-directory: ${{ github.workspace }}
+        env:
+          COMPOSE_FILE: ${{ inputs.compose_file }}
+        run: docker compose down -v || true
+
+      - name: Start the Docker stack
+        if: inputs.compose_file != ''
+        working-directory: ${{ github.workspace }}
+        env:
+          COMPOSE_FILE: ${{ inputs.compose_file }}
+        run: docker compose up -d --wait
+
+      - name: Set up the test data
+        if: inputs.setup_command != ''
+        working-directory: ${{ github.workspace }}
+        run: ${{ inputs.setup_command }}
+
       - name: Resolve Playwright version
+        if: inputs.install_browsers
         id: playwright-version
         run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
 
       # Restore and save apart, so the browsers are cached even while the suite is red.
       # Linux runners only: ~/.cache/ms-playwright is Linux's path, and installing the deps needs root or sudo (apt).
       - name: Restore Playwright browsers
+        if: inputs.install_browsers
         id: playwright-cache
         uses: actions/cache/restore@v4
         with:
@@ -187,6 +251,7 @@ jobs:
           key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright-version.outputs.version }}-${{ inputs.browsers }}
 
       - name: Install Playwright browsers
+        if: inputs.install_browsers
         id: install-browsers
         env:
           BROWSERS: ${{ inputs.browsers }}
@@ -231,6 +296,33 @@ jobs:
           if-no-files-found: ignore
           retention-days: ${{ inputs.report_retention_days }}
           overwrite: true
+
+      # The stack's side of a failure. Not masked like the job log: keep secrets out of the services' output
+      - name: Collect the Docker stack logs
+        if: failure() && inputs.compose_file != ''
+        continue-on-error: true
+        working-directory: ${{ github.workspace }}
+        env:
+          COMPOSE_FILE: ${{ inputs.compose_file }}
+        run: docker compose logs --no-color --timestamps > "$RUNNER_TEMP/docker-stack.log"
+
+      - name: Upload the Docker stack logs
+        if: failure() && inputs.compose_file != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-docker-logs-${{ inputs.project }}-${{ inputs.environment }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/docker-stack.log
+          if-no-files-found: ignore
+          retention-days: ${{ inputs.report_retention_days }}
+          overwrite: true
+
+      - name: Stop the Docker stack
+        if: always() && inputs.compose_file != ''
+        working-directory: ${{ github.workspace }}
+        env:
+          COMPOSE_FILE: ${{ inputs.compose_file }}
+        run: docker compose down -v || true
 
   # A job of its own, so a run killed by timeout-minutes or a hung suite still posts: a green run posts too,
   # so a missing message flags a run that never got to this job. Posting never fails the run.
