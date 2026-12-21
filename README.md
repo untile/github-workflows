@@ -15,7 +15,7 @@ Centralizes CI/CD pipelines, composite actions, and shared automation logic to k
 
 ## 🚀 Available Workflows
 
-This repository contains 5 reusable workflows:
+This repository contains 6 reusable workflows:
 
 ### 1. [Audit Dependencies](documentation/audit-dependencies.md)
 
@@ -152,6 +152,35 @@ jobs:
     uses: untile/github-workflows/.github/workflows/jira-key-check.yml@v1
     with:
       project_keys: "ABC"
+```
+
+---
+
+### 6. [E2E Deployed](documentation/e2e-deployed.md)
+
+Reusable workflow that **runs the Playwright BDD suite against a deployed environment**:
+
+- One caller per project and environment, named `e2e-<project>-<env>` (e.g. `e2e-kiverify-dev`)
+- Reads vars and secrets from the GitHub environment `e2e-<project>-<env>`
+- Uploads the Allure and Playwright reports
+- Posts the result to the #e2e-alerts Slack channel
+
+Usage example (`.github/workflows/e2e-kiverify-dev.yml`):
+
+```yaml
+name: e2e-kiverify-dev
+on:
+  schedule:
+    - cron: '0 4 * * 1-5'
+  workflow_dispatch:
+jobs:
+  e2e:
+    uses: untile/github-workflows/.github/workflows/e2e-deployed.yml@v1
+    with:
+      project: kiverify
+      environment: dev
+    secrets:
+      slack_webhook_url: ${{ secrets.E2E_SLACK_WEBHOOK_URL }}
 ```
 
 ---
