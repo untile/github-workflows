@@ -61,7 +61,7 @@ on:
         type: string
 
       required_env:
-        description: "Comma-separated vars/secrets of the environment that must be set (e.g. 'E2E_WEBAPP_URL,E2E_TEST_USERS_JSON')"
+        description: "Comma-separated E2E_* vars/secrets of the environment that must be set (e.g. 'E2E_WEBAPP_URL,E2E_TEST_USERS_JSON')"
         required: false
         default: ""
         type: string
@@ -167,6 +167,7 @@ jobs:
             [ -z "$name" ] && continue
             # Validate before ${!name}: a non-identifier would be evaluated
             [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "::error::'${name}' in required_env is not a valid variable name"; status=1; continue; }
+            [[ $name == E2E_* ]] || { echo "::error::'${name}' in required_env: only E2E_* names are exported to the suite"; status=1; continue; }
             [ -n "${!name}" ] || { echo "::error::${name} is missing in the e2e-${E2E_PROJECT}-${E2E_ENVIRONMENT} environment"; status=1; }
           done
           exit $status
@@ -236,8 +237,10 @@ jobs:
   notify:
     name: Post the result to #e2e-alerts
     needs: e2e
+    # Always posts, cancelled runs included: a job past timeout-minutes ends as cancelled, not failure
     if: always()
-    runs-on: ${{ inputs.runs_on || vars.RUNNER || 'ubuntu-latest' }}
+    # GitHub-hosted: still posts when the self-hosted pool is down or saturated
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Post the result to #e2e-alerts
@@ -250,7 +253,11 @@ jobs:
           REPORT_URL: ${{ needs.e2e.outputs.report_url }}
         run: |
           [ -n "$WEBHOOK" ] || { echo "::warning::No slack_webhook_url: result not posted to #e2e-alerts"; exit 0; }
-          [ "$STATUS" = "success" ] && icon="✅" || icon="❌"
+          case "$STATUS" in
+            success)   icon="✅" ;;
+            cancelled) icon="⚠️"; STATUS="cancelled (timeout, replaced or manual)" ;;
+            *)         icon="❌" ;;
+          esac
           text="${icon} *${TITLE}*: ${STATUS}"$'\n'"<${RUN_URL}|Run>"
           [ -n "$REPORT_URL" ] && text="${text} · <${REPORT_URL}|Reports>"
           jq -n --arg text "$text" '{text: $text}' \
