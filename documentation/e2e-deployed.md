@@ -1,6 +1,6 @@
 # E2E Deployed Workflow
 
-Runs a project's Playwright BDD suite against a deployed environment (dev, staging) or against a Docker stack the job starts (**Docker mode**), and posts the result to the **#e2e-alerts** Slack channel, green runs included, so a missing message flags a run that never finished. The message comes from a separate job, so a run that times out or is cancelled still posts.
+Runs a project's Playwright BDD suite against a deployed environment (dev, staging) or against a Docker stack the job starts (**Docker mode**), and posts the result to the **#e2e-alerts** Slack channel, green runs included, so a missing message flags a run that never finished. The message comes from a separate job, so a run that times out or is cancelled still posts (except a cancelled Docker-mode PR run, see below).
 
 - **Deployed mode** (default) tests a deploy: the built image and the environment's own configuration (auth, secrets, URLs).
 - **Docker mode** (`compose_file` set) tests the code on a stack the job starts, e.g. on every PR and nightly. Use the environment name `docker`: `e2e-genip-docker`.
@@ -192,6 +192,6 @@ Add `E2E_BROWSER_WS` (e.g. `ws://127.0.0.1:3333/`) as a var of the `e2e-genip-do
 
 A failed scenario, report command, stack start or `setup_command` fails the run. Uploading the reports, saving the browser cache and posting to Slack never fail it.
 
-**Docker mode:** each ref has its own concurrency group, so PRs never wait on each other. A new push to a PR cancels that PR's older run, and that cancelled run posts nothing to Slack. Other runs on the same ref (`workflow_dispatch`, the nightly) queue instead, and GitHub keeps only one pending run per group: a third run replaces the pending one.
+**Docker mode:** each ref has its own concurrency group, so PRs never wait on each other. A new push to a PR cancels that PR's older run, and that cancelled run posts nothing to Slack. A PR run that times out looks the same (`cancelled`), so it posts nothing either: the PR's red check shows it. Deployed mode posts every cancelled run. Other runs on the same ref (`workflow_dispatch`, the nightly) queue instead, and GitHub keeps only one pending run per group: a third run replaces the pending one.
 
 **Deployed mode:** runs on the same environment never overlap, and a running suite is never cancelled. GitHub keeps **only one pending run** per environment: a third run replaces the pending one, which is cancelled. If a production deploy `needs` an E2E job, a replaced run cancels that deploy too, so re-run it.

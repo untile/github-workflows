@@ -347,12 +347,13 @@ jobs:
 
   # A job of its own, so a run killed by timeout-minutes or a hung suite still posts: a green run posts too,
   # so a missing message flags a run that never got to this job. Posting never fails the run.
-  # A PR run cancelled by a newer push is replaced, not lost: it posts nothing
+  # Docker mode only: a PR run cancelled by a newer push is replaced, not lost, so it posts nothing.
+  # A Docker PR run that times out is silent too (both end as cancelled); its PR shows the red check.
   notify:
     name: Post the result to #e2e-alerts
     needs: e2e
     # Always posts, cancelled runs included: a job past timeout-minutes ends as cancelled, not failure
-    if: always() && !(github.event_name == 'pull_request' && needs.e2e.result == 'cancelled')
+    if: always() && !(inputs.compose_file != '' && github.event_name == 'pull_request' && needs.e2e.result == 'cancelled')
     # GitHub-hosted: still posts when the self-hosted pool is down or saturated
     runs-on: ubuntu-latest
     timeout-minutes: 5
