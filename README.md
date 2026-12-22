@@ -190,6 +190,8 @@ jobs:
 
 - Workflows and actions are referenced by **Git tags**.
 - Use stable tags like `@v1` for compatibility, or `@v1.2.0` for a specific release.
+- **Versions are tags only, created on demand**, not on every merge and with no GitHub Release: when `master` has something worth a version, tag it with the next patch after the latest tag (e.g. `v1.3.0 >> v1.3.1`) and move `v1` to the same commit.
+- To see what a version changed: `git log v1.3.0..v1.3.1`, or compare the two tags on GitHub.
 
 ---
 
@@ -199,11 +201,13 @@ jobs:
 2. Create or update composite actions under `actions/`
 3. Create or update documentation under `documentation/`
 4. Test locally in another repository by referencing a branch (e.g., `@main`)
-5. When stable, create a new tag:
+5. Merge the PR into `master`. When a version is due, tag `master` with the next patch and move `v1`:
 
 ```bash
-git tag v1.0.0
-git push origin v1.0.0
+git checkout master && git pull --tags
+git tag --sort=-v:refname --list 'v*.*.*' | head -n 1   # latest, e.g. v1.3.0 → next is v1.3.1
+git tag v1.3.1 && git push origin v1.3.1
+git tag -f v1 && git push --force origin v1
 ```
 
 ---
