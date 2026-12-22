@@ -70,7 +70,7 @@ With `compose_file` set, the job:
 2. Runs `docker compose up -d --wait`: give every service a `healthcheck`, or `--wait` cannot tell when it is ready.
 3. Runs `setup_command`, then the suite.
 4. On failure, uploads `docker compose logs` as `e2e-docker-logs-<project>-<env>-<run_id>-<attempt>`.
-5. Always runs `docker compose down -v` at the end.
+5. Always runs `docker compose down -v --remove-orphans` at the end, so containers `setup_command` started go too.
 
 The runner needs Docker with Compose v2. A run killed before its teardown (runner lost, job timeout) leaves its volumes behind: on a persistent self-hosted runner, prune them on a schedule (`docker volume prune`). The services' logs are **not masked** like the job log: keep secrets out of what they print.
 
