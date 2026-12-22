@@ -115,6 +115,12 @@ on:
         default: 7
         type: number
 
+      extra_artifact_paths:
+        description: "More paths for the reports artifact, one per line, from the repo root (e.g. 'packages/e2e/reports/'). Empty adds none"
+        required: false
+        default: ""
+        type: string
+
       runs_on:
         description: "Runner label for the job. Empty uses the RUNNER variable (org or repo), falling back to ubuntu-latest"
         required: false
@@ -313,6 +319,7 @@ jobs:
             ${{ inputs.working_directory }}/allure-report/
             ${{ inputs.working_directory }}/playwright-report/
             ${{ inputs.working_directory }}/test-results/
+            ${{ inputs.extra_artifact_paths }}
           if-no-files-found: ignore
           retention-days: ${{ inputs.report_retention_days }}
           overwrite: true

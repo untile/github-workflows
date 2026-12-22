@@ -49,6 +49,7 @@ The job reads its vars and secrets from the GitHub environment `e2e-<project>-<e
 - **required_env** (string, default `""`): comma-separated `E2E_*` names that must be set in the environment. The run fails early with a clear error when one is missing, does not start with `E2E_` (only those are exported) or is not a valid variable name. Empty entries are ignored.
 - **timeout_minutes** (number, default `20`): keep Playwright's `globalTimeout` under it.
 - **report_retention_days** (number, default `7`)
+- **extra_artifact_paths** (string, default `""`): more paths for the reports artifact, one per line, **from the repo root**, e.g. a results file the caller turns into a PR comment (`packages/e2e/reports/`) or a second suite's report (`playwright-report/`). Anyone with read access to the repo can download the artifact: never list env files or anything else holding secrets.
 - **runs_on** (string, default `""`): empty uses the `RUNNER` variable, falling back to `ubuntu-latest`. **Linux only**, and the runner needs root or passwordless `sudo`: Playwright installs the browsers' system dependencies with apt. On a persistent self-hosted runner, that changes the host. The Slack post always runs on `ubuntu-latest`, so it still posts when that runner pool is down.
 
 ---
@@ -96,7 +97,7 @@ Rules:
 
 ## 📦 Artifacts
 
-One artifact, `e2e-reports-<project>-<env>-<run_id>-<attempt>`, with `allure-report/`, `playwright-report/` and `test-results/` (whichever exist). The Slack message links to it. Docker mode adds the stack's logs on failure (see above).
+One artifact, `e2e-reports-<project>-<env>-<run_id>-<attempt>`, with `allure-report/`, `playwright-report/` and `test-results/` (whichever exist), plus any `extra_artifact_paths`. Paths outside `working_directory` change the layout inside the artifact: it is rooted at the folder all the paths share, e.g. `packages/e2e/allure-report/` instead of `allure-report/`. The Slack message links to it. Docker mode adds the stack's logs on failure (see above).
 
 ---
 
