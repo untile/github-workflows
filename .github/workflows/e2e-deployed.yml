@@ -188,6 +188,9 @@ jobs:
             echo "${NPM_SCOPE}:registry=https://npm.pkg.github.com" >> "$RUNNER_TEMP/.npmrc"
           fi
           echo "NPM_CONFIG_USERCONFIG=$RUNNER_TEMP/.npmrc" >> "$GITHUB_ENV"
+          # Placeholder, never the token: npm loads the config in every step (npx, test_command) without failing,
+          # and only npm ci and setup_command get the real token, through their step env, which overrides it
+          echo "NODE_AUTH_TOKEN=XXXXX-XXXXX-XXXXX-XXXXX" >> "$GITHUB_ENV"
 
       - name: Install dependencies
         working-directory: ${{ inputs.install_directory }}
@@ -339,7 +342,8 @@ jobs:
         working-directory: ${{ github.workspace }}
         env:
           COMPOSE_FILE: ${{ inputs.compose_file }}
-        run: docker compose down -v || true
+        # --remove-orphans: also removes containers setup_command started under this run's project name
+        run: docker compose down -v --remove-orphans || true
 
   # A job of its own, so a run killed by timeout-minutes or a hung suite still posts: a green run posts too,
   # so a missing message flags a run that never got to this job. Posting never fails the run.
